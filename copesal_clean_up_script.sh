@@ -1,9 +1,14 @@
 #!/bin/bash
 
 # ==========================================
-# SCHOOL COMPUTER MAINTENANCE SCRIPT v8
+# SCHOOL COMPUTER MAINTENANCE SCRIPT v8.1
 # For Linux Mint / Zorin OS
 # ==========================================
+# Changes in v8.1:
+#  - Disk report covers / and /home (student files live on /home)
+#  - Log keeps only BleachBit summaries (not one line per deleted file) and is trimmed when large
+#  - No more harmless chown errors from BleachBit when run as the student user
+#  - Health check re-enables snapd.apparmor if a snapd update disabled it
 # Changes since v7:
 #  - Student folders are found by their real (localized) names, e.g. Descargas/Imágenes
 #  - Hidden files in those folders are cleaned too (optional age limit available)
@@ -61,6 +66,11 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# Keep the log from growing forever: if over 5 MB, keep only the last 3000 lines
+if [ -f "$LOG_FILE" ] && [ "$(stat -c %s "$LOG_FILE")" -gt 5242880 ]; then
+    tail -n 3000 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+fi
+
 # Prevent two copies running at once
 exec 9>/run/school_maintenance.lock
 if ! flock -n 9; then
@@ -72,6 +82,20 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 APT_OPTS=(-y -o DPkg::Lock::Timeout=600
           -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+# Disk usage summary for / and /home (if /home is a separate partition)
+disk_summary() {
+    df -h --output=target,pcent,avail / /home 2>/dev/null | awk 'NR>1 && !seen[$0]++ {printf "%s %s (%s free)  ", $1, $2, $3}'
+}
+
+# Run BleachBit, logging only its summary (it prints one line per deleted file)
+run_bleachbit() {
+    local out
+    out=$(mktemp)
+    "$@" > "$out" 2>&1
+    grep -avE '^(Delete|Eliminar|Borrar|Clean|Limpiar|Wipe|Truncate|Info)' "$out" | tail -n 15 >> "$LOG_FILE"
+    rm -f "$out"
+}
 
 # Exact check: is this .deb package installed?
 pkg_installed() {
@@ -97,9 +121,8 @@ log_msg "--------------------------------" "$BLUE"
 log_msg "STARTING MAINTENANCE TASK on $(hostname)" "$BLUE"
 log_msg "--------------------------------" "$BLUE"
 
-USAGE_START=$(df -h / | awk 'NR==2 {print $5}')
-AVAIL_START=$(df -h / | awk 'NR==2 {print $4}')
-log_msg "Initial Disk Usage: $USAGE_START ($AVAIL_START Available)" "$YELLOW"
+DISK_START=$(disk_summary)
+log_msg "Initial Disk Usage: $DISK_START" "$YELLOW"
 
 
 # 2. CLEAN USER FOLDERS
@@ -253,7 +276,7 @@ if command -v bleachbit &> /dev/null; then
 
     # C. Run system clean (as root: apt, journald, /tmp, root's caches)
     if [ -s /root/.config/bleachbit/bleachbit.ini ]; then
-        bleachbit --clean --preset >> "$LOG_FILE" 2>&1
+        run_bleachbit bleachbit --clean --preset
         log_msg "  [OK] BleachBit system cycle complete." "$GREEN"
     else
         log_msg "  [ERR] No BleachBit config available. Skipping system clean." "$RED"
@@ -261,7 +284,9 @@ if command -v bleachbit &> /dev/null; then
 
     # D. Run user clean (as the student: browser caches, thumbnails, trash)
     if id "$TARGET_USER" &>/dev/null; then
-        sudo -u "$TARGET_USER" -H bleachbit --clean "${USER_BLEACHBIT_CLEANERS[@]}" >> "$LOG_FILE" 2>&1
+        # env -u SUDO_*: otherwise BleachBit tries to chown its config to root and logs errors
+        run_bleachbit sudo -u "$TARGET_USER" -H env -u SUDO_UID -u SUDO_GID -u SUDO_USER \
+            bleachbit --clean "${USER_BLEACHBIT_CLEANERS[@]}"
         log_msg "  [OK] BleachBit cycle complete for $TARGET_USER." "$GREEN"
     fi
 fi
@@ -353,7 +378,17 @@ else
     log_msg "  [OK] No failed services." "$GREEN"
 fi
 
-# C. Boot time (from the current boot)
+# C. snapd.apparmor: some snapd updates leave it disabled, which breaks snap apps
+if systemctl list-unit-files snapd.apparmor.service &>/dev/null \
+   && ! systemctl is-enabled --quiet snapd.apparmor.service; then
+    if systemctl enable --now snapd.apparmor.service >> "$LOG_FILE" 2>&1; then
+        log_msg "  [FIXED] snapd.apparmor was disabled; re-enabled it." "$YELLOW"
+    else
+        log_msg "  [WARN] snapd.apparmor is disabled and could not be enabled." "$RED"
+    fi
+fi
+
+# D. Boot time (from the current boot)
 BOOT_TIME=$(systemd-analyze 2>/dev/null | head -1 | sed 's/.*= //')
 [ -n "$BOOT_TIME" ] && log_msg "  [INFO] Last boot took: $BOOT_TIME" "$NC"
 
@@ -361,12 +396,11 @@ BOOT_TIME=$(systemd-analyze 2>/dev/null | head -1 | sed 's/.*= //')
 # FINAL STATUS
 # ==========================================
 log_msg "--------------------------------" "$BLUE"
-USAGE_END=$(df -h / | awk 'NR==2 {print $5}')
-AVAIL_END=$(df -h / | awk 'NR==2 {print $4}')
+DISK_END=$(disk_summary)
 
 log_msg "MAINTENANCE COMPLETE" "$GREEN"
-log_msg "Started at: $USAGE_START ($AVAIL_START)" "$YELLOW"
-log_msg "Ended at:   $USAGE_END ($AVAIL_END)" "$GREEN"
+log_msg "Started at: $DISK_START" "$YELLOW"
+log_msg "Ended at:   $DISK_END" "$GREEN"
 if [ -f /var/run/reboot-required ]; then
     log_msg "A REBOOT IS REQUIRED to finish installing updates." "$RED"
 fi
