@@ -1,14 +1,46 @@
 #!/bin/bash
 
 # ==========================================
-# SCHOOL COMPUTER MAINTENANCE SCRIPT v7
+# SCHOOL COMPUTER MAINTENANCE SCRIPT v8
 # For Linux Mint / Zorin OS
 # ==========================================
+# Changes since v7:
+#  - Student folders are found by their real (localized) names, e.g. Descargas/Imágenes
+#  - Hidden files in those folders are cleaned too (optional age limit available)
+#  - BleachBit now also runs as the student user: browser caches + cookies, thumbnails, trash
+#    (v7 only cleaned root's own caches)
+#  - APT waits for other updaters (unattended-upgrades) instead of failing, and repairs dpkg first
+#  - Exact package-installed checks (no partial-name matches)
+#  - Old disabled snap revisions are removed
+#  - Health check: warns about fstab entries pointing to disks that don't exist (slow boot!)
+#  - Reports failed services and whether a reboot is required
+#  - Only one copy of the script can run at a time
 
 # --- CONFIGURATION ---
 TARGET_USER="copesal"  # The user whose folders we are cleaning
 LOG_FILE="/var/log/school_maintenance.log"
 BLEACHBIT_CFG_URL="https://github.com/fcortesjp/school-maintenance/raw/refs/heads/main/bleachbit.ini"
+
+# Which of the user's standard folders to empty (XDG names, they are localized automatically)
+XDG_DIRS_TO_CLEAN=("DOWNLOAD" "PICTURES")
+
+# Only delete files older than this many days in those folders. 0 = delete everything.
+# Staff are told to keep files in their Google Workspace Drive, so we clear everything.
+KEEP_RECENT_DAYS=0
+
+# BleachBit cleaners run as the student user.
+# Cookies are cleared so nobody stays logged in to Gmail/Drive on shared PCs.
+USER_BLEACHBIT_CLEANERS=(
+    "system.cache"
+    "system.trash"
+    "thumbnails.cache"
+    "google_chrome.cache"
+    "google_chrome.cookies"
+    "chromium.cache"
+    "chromium.cookies"
+    "firefox.cache"
+    "firefox.cookies"
+)
 
 # Colors for pretty output
 RED='\033[0;31m'
@@ -20,7 +52,7 @@ NC='\033[0m' # No Color
 # Helper function for logging and printing
 log_msg() {
     echo -e "${2}${1}${NC}"
-    echo "$(date): $1" >> "$LOG_FILE"
+    echo "$(date '+%F %T'): $1" >> "$LOG_FILE"
 }
 
 # Ensure script is run as root (sudo)
@@ -29,10 +61,40 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# Prevent two copies running at once
+exec 9>/run/school_maintenance.lock
+if ! flock -n 9; then
+    echo -e "${RED}Maintenance is already running on this computer.${NC}"
+    exit 1
+fi
+
+# Common apt-get options: never prompt, keep old configs, wait up to 10 min for the apt lock
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o DPkg::Lock::Timeout=600
+          -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+# Exact check: is this .deb package installed?
+pkg_installed() {
+    dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+}
+
+# Resolve a user's XDG folder (e.g. DOWNLOAD -> /home/copesal/Descargas)
+user_xdg_dir() {
+    local user="$1" key="$2" home dir
+    home=$(getent passwd "$user" | cut -d: -f6)
+    dir=$(grep "^XDG_${key}_DIR=" "$home/.config/user-dirs.dirs" 2>/dev/null \
+          | cut -d= -f2- | tr -d '"')
+    dir="${dir/\$HOME/$home}"
+    # Never return the home folder itself (XDG uses $HOME for "disabled" folders)
+    if [ -n "$dir" ] && [ "$dir" != "$home" ] && [ "$dir" != "$home/" ]; then
+        echo "$dir"
+    fi
+}
+
 # 1. CHECK DISK USAGE (START)
 # ==========================================
 log_msg "--------------------------------" "$BLUE"
-log_msg "STARTING MAINTENANCE TASK" "$BLUE"
+log_msg "STARTING MAINTENANCE TASK on $(hostname)" "$BLUE"
 log_msg "--------------------------------" "$BLUE"
 
 USAGE_START=$(df -h / | awk 'NR==2 {print $5}')
@@ -40,25 +102,41 @@ AVAIL_START=$(df -h / | awk 'NR==2 {print $4}')
 log_msg "Initial Disk Usage: $USAGE_START ($AVAIL_START Available)" "$YELLOW"
 
 
-# 2. CLEAN USER FOLDERS (MOVED UP)
+# 2. CLEAN USER FOLDERS
 # ==========================================
 log_msg "Step 2: Clearing Student Folders..." "$BLUE"
 
-DIRS_TO_CLEAN=(
-    "/home/$TARGET_USER/Downloads"
-    "/home/$TARGET_USER/Pictures"
-)
+if ! id "$TARGET_USER" &>/dev/null; then
+    log_msg "  [WARN] User $TARGET_USER does not exist on this computer. Skipping." "$YELLOW"
+else
+    TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+    declare -A SEEN=()
+    DIRS_TO_CLEAN=()
+    for key in "${XDG_DIRS_TO_CLEAN[@]}"; do
+        DIRS_TO_CLEAN+=("$(user_xdg_dir "$TARGET_USER" "$key")")
+    done
+    # Also clean the English default names, in case both exist
+    DIRS_TO_CLEAN+=("$TARGET_HOME/Downloads" "$TARGET_HOME/Pictures")
 
-for dir in "${DIRS_TO_CLEAN[@]}"; do
-    if [ -d "$dir" ]; then
-        # Remove contents, but keep the folder itself
-        # The :? ensures we never run this on an empty variable
-        rm -rf "${dir:?}"/*
-        log_msg "  [OK] Cleared contents of $dir" "$GREEN"
-    else
-        log_msg "  [WARN] Directory not found: $dir" "$YELLOW"
-    fi
-done
+    for dir in "${DIRS_TO_CLEAN[@]}"; do
+        [ -z "$dir" ] && continue
+        [ -n "${SEEN[$dir]}" ] && continue
+        SEEN[$dir]=1
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+            # Delete contents (hidden files included), keep the folder itself
+            if [ "$KEEP_RECENT_DAYS" -gt 0 ]; then
+                find "$dir" -mindepth 1 -xdev -mtime +"$KEEP_RECENT_DAYS" ! -type d -delete 2>>"$LOG_FILE"
+                find "$dir" -mindepth 1 -xdev -type d -empty -delete 2>>"$LOG_FILE"
+                log_msg "  [OK] Cleared files older than $KEEP_RECENT_DAYS days in $dir" "$GREEN"
+            else
+                find "$dir" -mindepth 1 -xdev -delete 2>>"$LOG_FILE"
+                log_msg "  [OK] Cleared contents of $dir" "$GREEN"
+            fi
+        else
+            log_msg "  [SKIP] Directory not found: $dir" "$NC"
+        fi
+    done
+fi
 
 
 # 3. REMOVE FLATPAKS
@@ -79,28 +157,35 @@ FLATPAK_LIST=(
     "org.kde.minuet"
 )
 
-for app in "${FLATPAK_LIST[@]}"; do
-    if flatpak list --app | grep -q "$app"; then
-        log_msg "Removing $app..." "$NC"
-        flatpak uninstall "$app" -y >> "$LOG_FILE" 2>&1
-        if [ $? -eq 0 ]; then
-            log_msg "  [OK] $app removed." "$GREEN"
+if command -v flatpak &>/dev/null; then
+    INSTALLED_FLATPAKS=$(flatpak list --app --columns=application 2>/dev/null)
+    for app in "${FLATPAK_LIST[@]}"; do
+        if grep -qxF "$app" <<< "$INSTALLED_FLATPAKS"; then
+            log_msg "Removing $app..." "$NC"
+            if flatpak uninstall "$app" -y --noninteractive >> "$LOG_FILE" 2>&1; then
+                log_msg "  [OK] $app removed." "$GREEN"
+            else
+                log_msg "  [ERR] Failed to remove $app." "$RED"
+            fi
         else
-            log_msg "  [ERR] Failed to remove $app." "$RED"
+            log_msg "  [SKIP] $app not found." "$NC"
         fi
-    else
-        log_msg "  [SKIP] $app not found." "$NC"
-    fi
-done
+    done
 
-# Clean up unused flatpak runtimes immediately to free space
-log_msg "Cleaning unused Flatpak runtimes..." "$NC"
-flatpak uninstall --unused -y >> "$LOG_FILE" 2>&1
+    # Clean up unused flatpak runtimes immediately to free space
+    log_msg "Cleaning unused Flatpak runtimes..." "$NC"
+    flatpak uninstall --unused -y --noninteractive >> "$LOG_FILE" 2>&1
+else
+    log_msg "  [SKIP] Flatpak is not installed." "$NC"
+fi
 
 
 # 4. REMOVE APT PACKAGES
 # ==========================================
 log_msg "Step 4: Removing Standard Packages (APT)..." "$BLUE"
+
+# Repair any interrupted install from a previous run (e.g. computer turned off mid-update)
+dpkg --configure -a >> "$LOG_FILE" 2>&1
 
 APT_LIST=(
     "thunderbird"
@@ -116,19 +201,23 @@ APT_LIST=(
     "minetest"
 )
 
+TO_PURGE=()
 for pkg in "${APT_LIST[@]}"; do
-    if dpkg -l | grep -q "^ii  $pkg"; then
-        log_msg "Purging $pkg..." "$NC"
-        apt purge "$pkg" -y >> "$LOG_FILE" 2>&1
-        if [ $? -eq 0 ]; then
-            log_msg "  [OK] $pkg purged." "$GREEN"
-        else
-            log_msg "  [ERR] Failed to purge $pkg." "$RED"
-        fi
+    if pkg_installed "$pkg"; then
+        TO_PURGE+=("$pkg")
     else
         log_msg "  [SKIP] $pkg not installed." "$NC"
     fi
 done
+
+if [ ${#TO_PURGE[@]} -gt 0 ]; then
+    log_msg "Purging: ${TO_PURGE[*]}" "$NC"
+    if apt-get purge "${APT_OPTS[@]}" "${TO_PURGE[@]}" >> "$LOG_FILE" 2>&1; then
+        log_msg "  [OK] Packages purged." "$GREEN"
+    else
+        log_msg "  [ERR] Failed to purge some packages (see $LOG_FILE)." "$RED"
+    fi
+fi
 
 
 # 5. BLEACHBIT (INSTALL/CONFIGURE/RUN)
@@ -138,9 +227,8 @@ log_msg "Step 5: Setting up BleachBit..." "$BLUE"
 # A. Check and Install
 if ! command -v bleachbit &> /dev/null; then
     log_msg "  BleachBit not found. Installing..." "$YELLOW"
-    apt update >> "$LOG_FILE" 2>&1
-    apt install bleachbit -y >> "$LOG_FILE" 2>&1
-    if [ $? -eq 0 ]; then
+    apt-get update -o DPkg::Lock::Timeout=600 >> "$LOG_FILE" 2>&1
+    if apt-get install "${APT_OPTS[@]}" bleachbit >> "$LOG_FILE" 2>&1; then
         log_msg "  [OK] BleachBit installed." "$GREEN"
     else
         log_msg "  [ERR] Could not install BleachBit." "$RED"
@@ -149,65 +237,125 @@ else
     log_msg "  [OK] BleachBit is already installed." "$GREEN"
 fi
 
-# B. Download Config (Force overwrite to ensure latest version)
-# We place it in /root/.config
-mkdir -p /root/.config/bleachbit
-log_msg "  Downloading config from GitHub..." "$NC"
-wget -q -O /root/.config/bleachbit/bleachbit.ini "$BLEACHBIT_CFG_URL"
+if command -v bleachbit &> /dev/null; then
+    # B. Download system config. Use a temp file so a failed download never
+    #    leaves an empty or partial config behind; keep the last good one.
+    mkdir -p /root/.config/bleachbit
+    CFG_TMP=$(mktemp)
+    log_msg "  Downloading config from GitHub..." "$NC"
+    if wget -q -O "$CFG_TMP" "$BLEACHBIT_CFG_URL" && grep -q '^\[tree\]' "$CFG_TMP"; then
+        mv "$CFG_TMP" /root/.config/bleachbit/bleachbit.ini
+        log_msg "  [OK] Config applied." "$GREEN"
+    else
+        rm -f "$CFG_TMP"
+        log_msg "  [WARN] Download failed, using the last saved config (if any)." "$YELLOW"
+    fi
 
-if [ $? -eq 0 ]; then
-    log_msg "  [OK] Config applied." "$GREEN"
-    # C. Run Clean
-    bleachbit --clean --preset >> "$LOG_FILE" 2>&1
-    log_msg "  [OK] BleachBit cycle complete." "$GREEN"
-else
-    log_msg "  [ERR] Failed to download config. Skipping cleanup." "$RED"
+    # C. Run system clean (as root: apt, journald, /tmp, root's caches)
+    if [ -s /root/.config/bleachbit/bleachbit.ini ]; then
+        bleachbit --clean --preset >> "$LOG_FILE" 2>&1
+        log_msg "  [OK] BleachBit system cycle complete." "$GREEN"
+    else
+        log_msg "  [ERR] No BleachBit config available. Skipping system clean." "$RED"
+    fi
+
+    # D. Run user clean (as the student: browser caches, thumbnails, trash)
+    if id "$TARGET_USER" &>/dev/null; then
+        sudo -u "$TARGET_USER" -H bleachbit --clean "${USER_BLEACHBIT_CLEANERS[@]}" >> "$LOG_FILE" 2>&1
+        log_msg "  [OK] BleachBit cycle complete for $TARGET_USER." "$GREEN"
+    fi
 fi
+
 
 # 6. SYSTEM UPDATES (APT)
 # ==========================================
 log_msg "Step 6: Updating System Packages (APT)..." "$BLUE"
 
-export DEBIAN_FRONTEND=noninteractive
-
-# Define options to force "Keep Old Config" so it never prompts
-APT_OPTIONS="-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-
-apt update >> "$LOG_FILE" 2>&1
-apt upgrade $APT_OPTIONS >> "$LOG_FILE" 2>&1
-
-if [ $? -eq 0 ]; then
+apt-get update -o DPkg::Lock::Timeout=600 >> "$LOG_FILE" 2>&1
+# --with-new-pkgs behaves like 'apt upgrade': it can install new kernels
+if apt-get upgrade --with-new-pkgs "${APT_OPTS[@]}" >> "$LOG_FILE" 2>&1; then
     log_msg "  [OK] System (APT) Updated/Upgraded successfully." "$GREEN"
 else
-    log_msg "  [ERR] Errors occurred during APT upgrade." "$RED"
+    log_msg "  [ERR] Errors occurred during APT upgrade (see $LOG_FILE)." "$RED"
 fi
 
 
-# 7. REFRESH SNAPS & FLATPAKS (NEW STEP)
+# 7. REFRESH SNAPS & FLATPAKS
 # ==========================================
 log_msg "Step 7: Refreshing Snaps and Flatpaks..." "$BLUE"
 
 # Refresh Snaps
 if command -v snap &> /dev/null; then
     log_msg "Updating Snaps..." "$NC"
-    snap refresh >> "$LOG_FILE" 2>&1
-    log_msg "  [OK] Snaps refreshed." "$GREEN"
+    if snap refresh >> "$LOG_FILE" 2>&1; then
+        log_msg "  [OK] Snaps refreshed." "$GREEN"
+    else
+        log_msg "  [ERR] Snap refresh had errors." "$RED"
+    fi
+    # Keep only 2 revisions of each snap from now on, and remove old ones now
+    snap set system refresh.retain=2 >> "$LOG_FILE" 2>&1
+    snap list --all | awk '/disabled/{print $1, $3}' | while read -r name rev; do
+        snap remove "$name" --revision="$rev" >> "$LOG_FILE" 2>&1 \
+            && log_msg "  [OK] Removed old snap $name (rev $rev)." "$GREEN"
+    done
 fi
 
 # Update Flatpaks
 if command -v flatpak &> /dev/null; then
     log_msg "Updating Flatpaks..." "$NC"
-    flatpak update -y >> "$LOG_FILE" 2>&1
-    log_msg "  [OK] Flatpaks updated." "$GREEN"
+    if flatpak update -y --noninteractive >> "$LOG_FILE" 2>&1; then
+        log_msg "  [OK] Flatpaks updated." "$GREEN"
+    else
+        log_msg "  [ERR] Flatpak update had errors." "$RED"
+    fi
 fi
 
 
 # 8. POST-UPDATE CLEANUP
 # ==========================================
 log_msg "Step 8: Final Cache Cleanup..." "$BLUE"
-apt clean >> "$LOG_FILE" 2>&1
-apt autoremove --purge -y >> "$LOG_FILE" 2>&1
+apt-get autoremove --purge "${APT_OPTS[@]}" >> "$LOG_FILE" 2>&1
+apt-get clean >> "$LOG_FILE" 2>&1
 log_msg "  [OK] Cache cleaned." "$GREEN"
+
+
+# 9. HEALTH CHECKS (report only, nothing is changed)
+# ==========================================
+log_msg "Step 9: Health Checks..." "$BLUE"
+
+# A. fstab entries pointing to disks that no longer exist.
+#    These cause a 90-second wait on every boot.
+FSTAB_OK=1
+while read -r spec mnt type opts _; do
+    case "$spec" in
+        UUID=*)      dev="/dev/disk/by-uuid/${spec#UUID=}" ;;
+        PARTUUID=*)  dev="/dev/disk/by-partuuid/${spec#PARTUUID=}" ;;
+        LABEL=*)     dev="/dev/disk/by-label/${spec#LABEL=}" ;;
+        *)           continue ;;
+    esac
+    [[ "$opts" == *nofail* ]] && continue
+    if [ ! -e "$dev" ]; then
+        FSTAB_OK=0
+        log_msg "  [WARN] fstab: $spec ($mnt, $type) does not exist -> slow boot!" "$RED"
+        if [ "$type" = "swap" ]; then
+            REAL_SWAP=$(blkid -t TYPE=swap -o value -s UUID | head -1)
+            [ -n "$REAL_SWAP" ] && log_msg "         Swap partition found with UUID=$REAL_SWAP. Update /etc/fstab." "$YELLOW"
+        fi
+    fi
+done < <(grep -Ev '^\s*(#|$)' /etc/fstab)
+[ $FSTAB_OK -eq 1 ] && log_msg "  [OK] All fstab disks are present." "$GREEN"
+
+# B. Failed services
+FAILED=$(systemctl --failed --no-legend --plain | awk '{print $1}' | tr '\n' ' ')
+if [ -n "$FAILED" ]; then
+    log_msg "  [WARN] Failed services: $FAILED" "$YELLOW"
+else
+    log_msg "  [OK] No failed services." "$GREEN"
+fi
+
+# C. Boot time (from the current boot)
+BOOT_TIME=$(systemd-analyze 2>/dev/null | head -1 | sed 's/.*= //')
+[ -n "$BOOT_TIME" ] && log_msg "  [INFO] Last boot took: $BOOT_TIME" "$NC"
 
 
 # FINAL STATUS
@@ -219,4 +367,7 @@ AVAIL_END=$(df -h / | awk 'NR==2 {print $4}')
 log_msg "MAINTENANCE COMPLETE" "$GREEN"
 log_msg "Started at: $USAGE_START ($AVAIL_START)" "$YELLOW"
 log_msg "Ended at:   $USAGE_END ($AVAIL_END)" "$GREEN"
+if [ -f /var/run/reboot-required ]; then
+    log_msg "A REBOOT IS REQUIRED to finish installing updates." "$RED"
+fi
 log_msg "--------------------------------" "$BLUE"
